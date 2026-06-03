@@ -1,5 +1,6 @@
-// Package protocol frames messages on a TCP stream. Each message is a
-// 4-byte big-endian length followed by that many bytes of JSON.
+// Package protocol defines the messages nodes exchange and how they are
+// framed on a TCP stream. Each message is a 4-byte big-endian length
+// followed by that many bytes of JSON.
 package protocol
 
 import (
@@ -12,6 +13,25 @@ import (
 // MaxMessageSize stops a corrupt or hostile length prefix from making us
 // allocate gigabytes.
 const MaxMessageSize = 1 << 20
+
+type Op string
+
+const (
+	OpGet Op = "GET"
+	OpPut Op = "PUT"
+)
+
+type Request struct {
+	Op    Op
+	Key   string
+	Value string
+}
+
+type Response struct {
+	Found bool
+	Value string
+	Err   string
+}
 
 func Write(w io.Writer, msg any) error {
 	body, err := json.Marshal(msg)
