@@ -3,18 +3,28 @@ package server
 
 import (
 	"net"
+	"sync"
 
 	"kvstore/protocol"
 )
 
 type Server struct {
-	ln    net.Listener
+	ln net.Listener
+
+	mu    sync.Mutex
 	store map[string]string
-	done  chan struct{}
+	conns map[net.Conn]bool
+
+	wg sync.WaitGroup
 }
 
 func Start(ln net.Listener) *Server {
-	s := &Server{ln: ln, store: map[string]string{}, done: make(chan struct{})}
+	s := &Server{
+		ln:    ln,
+		store: map[string]string{},
+		conns: map[net.Conn]bool{},
+	}
+	s.wg.Add(1)
 	go s.acceptLoop()
 	return s
 }
@@ -22,31 +32,54 @@ func Start(ln net.Listener) *Server {
 // Close stops the server and drops its in-memory data, like a crash.
 func (s *Server) Close() {
 	s.ln.Close()
-	<-s.done
+	s.mu.Lock()
+	for c := range s.conns {
+		c.Close()
+	}
+	s.mu.Unlock()
+	s.wg.Wait()
 }
 
-// acceptLoop serves one connection at a time, so the store needs no lock.
 func (s *Server) acceptLoop() {
-	defer close(s.done)
+	defer s.wg.Done()
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
 			return // listener closed
 		}
-		s.serveConn(conn)
+		s.mu.Lock()
+		s.conns[conn] = true
+		s.mu.Unlock()
+		s.wg.Add(1)
+		go s.serveConn(conn)
 	}
 }
 
+// serveConn answers requests on one connection until the client hangs up.
+// Each connection gets its own goroutine, so a slow client doesn't block
+// the others.
 func (s *Server) serveConn(conn net.Conn) {
-	defer conn.Close()
-	var req protocol.Request
-	if err := protocol.Read(conn, &req); err != nil {
-		return
+	defer s.wg.Done()
+	defer func() {
+		conn.Close()
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+	}()
+	for {
+		var req protocol.Request
+		if err := protocol.Read(conn, &req); err != nil {
+			return
+		}
+		if err := protocol.Write(conn, s.handle(req)); err != nil {
+			return
+		}
 	}
-	protocol.Write(conn, s.handle(req))
 }
 
 func (s *Server) handle(req protocol.Request) protocol.Response {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	switch req.Op {
 	case protocol.OpGet:
 		v, ok := s.store[req.Key]
