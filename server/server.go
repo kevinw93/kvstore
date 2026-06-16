@@ -6,10 +6,19 @@ import (
 	"sync"
 
 	"kvstore/protocol"
+	"kvstore/ring"
 )
 
+type Config struct {
+	Self   string   // this node's address, as it appears in Nodes
+	Nodes  []string // every node in the cluster
+	VNodes int      // virtual nodes per physical node
+}
+
 type Server struct {
-	ln net.Listener
+	cfg  Config
+	ring *ring.Ring
+	ln   net.Listener
 
 	mu    sync.Mutex
 	store map[string]string
@@ -18,8 +27,10 @@ type Server struct {
 	wg sync.WaitGroup
 }
 
-func Start(ln net.Listener) *Server {
+func Start(ln net.Listener, cfg Config) *Server {
 	s := &Server{
+		cfg:   cfg,
+		ring:  ring.New(cfg.VNodes, cfg.Nodes...),
 		ln:    ln,
 		store: map[string]string{},
 		conns: map[net.Conn]bool{},
@@ -78,6 +89,9 @@ func (s *Server) serveConn(conn net.Conn) {
 }
 
 func (s *Server) handle(req protocol.Request) protocol.Response {
+	if owner := s.ring.Owners(req.Key, 1)[0]; owner != s.cfg.Self {
+		return protocol.Response{Err: "not the primary for this key, send to " + owner}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch req.Op {

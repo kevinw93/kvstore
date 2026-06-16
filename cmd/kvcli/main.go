@@ -1,65 +1,46 @@
 // kvcli reads and writes keys.
 //
-//	kvcli -addr 127.0.0.1:7001 put greeting hello
-//	kvcli -addr 127.0.0.1:7001 get greeting
+//	kvcli -nodes 127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003 put greeting hello
+//	kvcli -nodes 127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003 get greeting
 package main
 
 import (
-	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"os"
+	"strings"
 	"time"
 
-	"kvstore/protocol"
+	"kvstore/client"
 )
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:7001", "server address")
+	nodes := flag.String("nodes", "", "comma-separated addresses of every node")
+	vnodes := flag.Int("vnodes", 64, "virtual nodes per server, matching the servers")
 	flag.Parse()
 
+	c := client.New(strings.Split(*nodes, ","), *vnodes, time.Second)
 	args := flag.Args()
 	switch {
 	case len(args) == 3 && args[0] == "put":
-		if _, err := call(*addr, protocol.Request{Op: protocol.OpPut, Key: args[1], Value: args[2]}); err != nil {
+		if err := c.Put(args[1], args[2]); err != nil {
 			fail(err)
 		}
 		fmt.Println("OK")
 	case len(args) == 2 && args[0] == "get":
-		resp, err := call(*addr, protocol.Request{Op: protocol.OpGet, Key: args[1]})
+		value, found, err := c.Get(args[1])
 		if err != nil {
 			fail(err)
 		}
-		if !resp.Found {
+		if !found {
 			fmt.Println("(not found)")
 			os.Exit(1)
 		}
-		fmt.Println(resp.Value)
+		fmt.Println(value)
 	default:
-		fmt.Fprintln(os.Stderr, "usage: kvcli -addr host:port put <key> <value> | get <key>")
+		fmt.Fprintln(os.Stderr, "usage: kvcli -nodes a,b,c put <key> <value> | get <key>")
 		os.Exit(2)
 	}
-}
-
-func call(addr string, req protocol.Request) (protocol.Response, error) {
-	conn, err := net.DialTimeout("tcp", addr, time.Second)
-	if err != nil {
-		return protocol.Response{}, err
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(time.Second))
-	if err := protocol.Write(conn, req); err != nil {
-		return protocol.Response{}, err
-	}
-	var resp protocol.Response
-	if err := protocol.Read(conn, &resp); err != nil {
-		return protocol.Response{}, err
-	}
-	if resp.Err != "" {
-		return resp, errors.New(resp.Err)
-	}
-	return resp, nil
 }
 
 func fail(err error) {

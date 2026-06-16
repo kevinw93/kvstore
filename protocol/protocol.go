@@ -6,8 +6,11 @@ package protocol
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
+	"time"
 )
 
 // MaxMessageSize stops a corrupt or hostile length prefix from making us
@@ -61,4 +64,26 @@ func Read(r io.Reader, msg any) error {
 		return err
 	}
 	return json.Unmarshal(body, msg)
+}
+
+// Call sends one request on a new connection. A server-side failure comes
+// back as an error too.
+func Call(addr string, req Request, timeout time.Duration) (Response, error) {
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return Response{}, err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(timeout))
+	if err := Write(conn, req); err != nil {
+		return Response{}, err
+	}
+	var resp Response
+	if err := Read(conn, &resp); err != nil {
+		return Response{}, err
+	}
+	if resp.Err != "" {
+		return resp, errors.New(resp.Err)
+	}
+	return resp, nil
 }
