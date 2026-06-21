@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
+	"time"
 
 	"kvstore/server"
 )
@@ -18,6 +19,7 @@ import (
 func main() {
 	addr := flag.String("addr", "127.0.0.1:7001", "address to listen on, which must appear in -nodes")
 	nodes := flag.String("nodes", "", "comma-separated addresses of every node")
+	replicas := flag.Int("replicas", 3, "copies of each key")
 	vnodes := flag.Int("vnodes", 64, "virtual nodes per server")
 	flag.Parse()
 
@@ -29,7 +31,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	srv := server.Start(ln, server.Config{Self: *addr, Nodes: all, VNodes: *vnodes})
+	srv := server.Start(ln, server.Config{
+		Self: *addr, Nodes: all, Replicas: *replicas, VNodes: *vnodes, Timeout: time.Second,
+	})
 	log.Printf("serving on %s", *addr)
 
 	stop := make(chan os.Signal, 1)

@@ -1,18 +1,25 @@
 // Package server is one storage node.
+//
+// The primary for a key (first owner on the ring) stores each PUT and
+// forwards it to the other owners. It replies once a majority of owners,
+// itself included, have the write.
 package server
 
 import (
 	"net"
 	"sync"
+	"time"
 
 	"kvstore/protocol"
 	"kvstore/ring"
 )
 
 type Config struct {
-	Self   string   // this node's address, as it appears in Nodes
-	Nodes  []string // every node in the cluster
-	VNodes int      // virtual nodes per physical node
+	Self     string   // this node's address, as it appears in Nodes
+	Nodes    []string // every node in the cluster
+	Replicas int      // copies of each key, the primary included
+	VNodes   int      // virtual nodes per physical node
+	Timeout  time.Duration
 }
 
 type Server struct {
@@ -89,18 +96,59 @@ func (s *Server) serveConn(conn net.Conn) {
 }
 
 func (s *Server) handle(req protocol.Request) protocol.Response {
-	if owner := s.ring.Owners(req.Key, 1)[0]; owner != s.cfg.Self {
-		return protocol.Response{Err: "not the primary for this key, send to " + owner}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	switch req.Op {
 	case protocol.OpGet:
+		if owner := s.ring.Owners(req.Key, 1)[0]; owner != s.cfg.Self {
+			return protocol.Response{Err: "not the primary for this key, send to " + owner}
+		}
+		s.mu.Lock()
 		v, ok := s.store[req.Key]
+		s.mu.Unlock()
 		return protocol.Response{Found: ok, Value: v}
 	case protocol.OpPut:
+		return s.put(req.Key, req.Value)
+	case protocol.OpReplicate:
+		s.mu.Lock()
 		s.store[req.Key] = req.Value
+		s.mu.Unlock()
 		return protocol.Response{}
 	}
 	return protocol.Response{Err: "unknown op " + string(req.Op)}
+}
+
+func (s *Server) put(key, value string) protocol.Response {
+	owners := s.ring.Owners(key, s.cfg.Replicas)
+	if owners[0] != s.cfg.Self {
+		return protocol.Response{Err: "not the primary for this key, send to " + owners[0]}
+	}
+
+	s.mu.Lock()
+	s.store[key] = value
+	s.mu.Unlock()
+
+	// The buffer lets late replies finish after we've stopped waiting.
+	acks := make(chan bool, len(owners)-1)
+	for _, addr := range owners[1:] {
+		go func(addr string) {
+			req := protocol.Request{Op: protocol.OpReplicate, Key: key, Value: value}
+			_, err := protocol.Call(addr, req, s.cfg.Timeout)
+			acks <- err == nil
+		}(addr)
+	}
+
+	need := len(owners)/2 + 1
+	got := 1 // our own copy
+	for range owners[1:] {
+		if got >= need {
+			break
+		}
+		if <-acks {
+			got++
+		}
+	}
+	if got < need {
+		// The write still sits on the nodes that got it.
+		return protocol.Response{Err: "write quorum not reached"}
+	}
+	return protocol.Response{}
 }

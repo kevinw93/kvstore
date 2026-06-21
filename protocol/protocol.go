@@ -20,8 +20,9 @@ const MaxMessageSize = 1 << 20
 type Op string
 
 const (
-	OpGet Op = "GET"
-	OpPut Op = "PUT"
+	OpGet       Op = "GET"
+	OpPut       Op = "PUT"       // client to primary
+	OpReplicate Op = "REPLICATE" // primary to replica
 )
 
 type Request struct {
