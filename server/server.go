@@ -98,9 +98,6 @@ func (s *Server) serveConn(conn net.Conn) {
 func (s *Server) handle(req protocol.Request) protocol.Response {
 	switch req.Op {
 	case protocol.OpGet:
-		if owner := s.ring.Owners(req.Key, 1)[0]; owner != s.cfg.Self {
-			return protocol.Response{Err: "not the primary for this key, send to " + owner}
-		}
 		s.mu.Lock()
 		v, ok := s.store[req.Key]
 		s.mu.Unlock()

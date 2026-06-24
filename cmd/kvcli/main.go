@@ -16,10 +16,11 @@ import (
 
 func main() {
 	nodes := flag.String("nodes", "", "comma-separated addresses of every node")
+	replicas := flag.Int("replicas", 3, "copies of each key, matching the servers")
 	vnodes := flag.Int("vnodes", 64, "virtual nodes per server, matching the servers")
 	flag.Parse()
 
-	c := client.New(strings.Split(*nodes, ","), *vnodes, time.Second)
+	c := client.New(strings.Split(*nodes, ","), *replicas, *vnodes, time.Second)
 	args := flag.Args()
 	switch {
 	case len(args) == 3 && args[0] == "put":
