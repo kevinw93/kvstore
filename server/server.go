@@ -1,8 +1,10 @@
 // Package server is one storage node.
 //
-// The primary for a key (first owner on the ring) stores each PUT and
-// forwards it to the other owners. It replies once a majority of owners,
-// itself included, have the write.
+// The primary for a key (first owner on the ring) stamps each PUT with a
+// Lamport version, stores it, and forwards it to the other owners. It
+// replies once a majority of owners, itself included, have the write.
+// Replicas keep whichever version is newest, so retries and repairs arriving
+// late or out of order can't roll a value back.
 package server
 
 import (
@@ -10,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"kvstore/clock"
 	"kvstore/protocol"
 	"kvstore/ring"
 )
@@ -22,13 +25,19 @@ type Config struct {
 	Timeout  time.Duration
 }
 
+type entry struct {
+	value   string
+	version protocol.Version
+}
+
 type Server struct {
-	cfg  Config
-	ring *ring.Ring
-	ln   net.Listener
+	cfg   Config
+	ring  *ring.Ring
+	clock clock.Lamport
+	ln    net.Listener
 
 	mu    sync.Mutex
-	store map[string]string
+	store map[string]entry
 	conns map[net.Conn]bool
 
 	wg sync.WaitGroup
@@ -39,7 +48,7 @@ func Start(ln net.Listener, cfg Config) *Server {
 		cfg:   cfg,
 		ring:  ring.New(cfg.VNodes, cfg.Nodes...),
 		ln:    ln,
-		store: map[string]string{},
+		store: map[string]entry{},
 		conns: map[net.Conn]bool{},
 	}
 	s.wg.Add(1)
@@ -99,18 +108,27 @@ func (s *Server) handle(req protocol.Request) protocol.Response {
 	switch req.Op {
 	case protocol.OpGet:
 		s.mu.Lock()
-		v, ok := s.store[req.Key]
+		e, ok := s.store[req.Key]
 		s.mu.Unlock()
-		return protocol.Response{Found: ok, Value: v}
+		return protocol.Response{Found: ok, Value: e.value, Version: e.version}
 	case protocol.OpPut:
 		return s.put(req.Key, req.Value)
 	case protocol.OpReplicate:
-		s.mu.Lock()
-		s.store[req.Key] = req.Value
-		s.mu.Unlock()
+		s.clock.Observe(req.Version.Lamport)
+		s.apply(req.Key, req.Value, req.Version)
 		return protocol.Response{}
 	}
 	return protocol.Response{Err: "unknown op " + string(req.Op)}
+}
+
+// apply keeps whichever of the stored and incoming versions is newer.
+func (s *Server) apply(key, value string, v protocol.Version) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.store[key]; ok && !v.Newer(cur.version) {
+		return
+	}
+	s.store[key] = entry{value: value, version: v}
 }
 
 func (s *Server) put(key, value string) protocol.Response {
@@ -119,15 +137,14 @@ func (s *Server) put(key, value string) protocol.Response {
 		return protocol.Response{Err: "not the primary for this key, send to " + owners[0]}
 	}
 
-	s.mu.Lock()
-	s.store[key] = value
-	s.mu.Unlock()
+	v := protocol.Version{Lamport: s.clock.Tick(), Node: s.cfg.Self}
+	s.apply(key, value, v)
 
 	// The buffer lets late replies finish after we've stopped waiting.
 	acks := make(chan bool, len(owners)-1)
 	for _, addr := range owners[1:] {
 		go func(addr string) {
-			req := protocol.Request{Op: protocol.OpReplicate, Key: key, Value: value}
+			req := protocol.Request{Op: protocol.OpReplicate, Key: key, Value: value, Version: v}
 			_, err := protocol.Call(addr, req, s.cfg.Timeout)
 			acks <- err == nil
 		}(addr)
@@ -147,5 +164,5 @@ func (s *Server) put(key, value string) protocol.Response {
 		// The write still sits on the nodes that got it.
 		return protocol.Response{Err: "write quorum not reached"}
 	}
-	return protocol.Response{}
+	return protocol.Response{Version: v}
 }

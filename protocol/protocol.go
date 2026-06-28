@@ -25,16 +25,33 @@ const (
 	OpReplicate Op = "REPLICATE" // primary to replica
 )
 
+// Version orders writes for last-writer-wins. Lamport timestamps can tie
+// across nodes, so the writing node's address breaks ties. That makes the
+// order total, and every replica picks the same winner.
+type Version struct {
+	Lamport uint64
+	Node    string
+}
+
+func (v Version) Newer(o Version) bool {
+	if v.Lamport != o.Lamport {
+		return v.Lamport > o.Lamport
+	}
+	return v.Node > o.Node
+}
+
 type Request struct {
-	Op    Op
-	Key   string
-	Value string
+	Op      Op
+	Key     string
+	Value   string
+	Version Version // REPLICATE only
 }
 
 type Response struct {
-	Found bool
-	Value string
-	Err   string
+	Found   bool
+	Value   string
+	Version Version
+	Err     string
 }
 
 func Write(w io.Writer, msg any) error {

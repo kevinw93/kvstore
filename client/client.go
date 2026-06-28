@@ -55,12 +55,11 @@ func (c *Client) Get(key string) (value string, found bool, err error) {
 		return "", false, fmt.Errorf("read quorum not reached: %d answered, need %d", len(answered), need)
 	}
 
-	// TODO: owners can disagree, and without versions we can't tell which
-	// copy is newest. Take the first one that has the key.
-	for _, r := range answered {
-		if r.resp.Found {
-			return r.resp.Value, true, nil
+	latest := answered[0].resp
+	for _, r := range answered[1:] {
+		if r.resp.Found && (!latest.Found || r.resp.Version.Newer(latest.Version)) {
+			latest = r.resp
 		}
 	}
-	return "", false, nil
+	return latest.Value, latest.Found, nil
 }
