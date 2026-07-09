@@ -115,20 +115,21 @@ func (s *Server) handle(req protocol.Request) protocol.Response {
 		return s.put(req.Key, req.Value)
 	case protocol.OpReplicate:
 		s.clock.Observe(req.Version.Lamport)
-		s.apply(req.Key, req.Value, req.Version)
-		return protocol.Response{}
+		return protocol.Response{Version: s.apply(req.Key, req.Value, req.Version)}
 	}
 	return protocol.Response{Err: "unknown op " + string(req.Op)}
 }
 
-// apply keeps whichever of the stored and incoming versions is newer.
-func (s *Server) apply(key, value string, v protocol.Version) {
+// apply keeps the newer of the stored and incoming versions and returns
+// the one it kept.
+func (s *Server) apply(key, value string, v protocol.Version) protocol.Version {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cur, ok := s.store[key]; ok && !v.Newer(cur.version) {
-		return
+		return cur.version
 	}
 	s.store[key] = entry{value: value, version: v}
+	return v
 }
 
 func (s *Server) put(key, value string) protocol.Response {
@@ -141,28 +142,40 @@ func (s *Server) put(key, value string) protocol.Response {
 	s.apply(key, value, v)
 
 	// The buffer lets late replies finish after we've stopped waiting.
-	acks := make(chan bool, len(owners)-1)
+	acks := make(chan protocol.Version, len(owners)-1)
 	for _, addr := range owners[1:] {
 		go func(addr string) {
 			req := protocol.Request{Op: protocol.OpReplicate, Key: key, Value: value, Version: v}
-			_, err := protocol.Call(addr, req, s.cfg.Timeout)
-			acks <- err == nil
+			resp, _ := protocol.Call(addr, req, s.cfg.Timeout)
+			acks <- resp.Version // zero, so no ack, if the call failed
 		}(addr)
 	}
 
 	need := len(owners)/2 + 1
 	got := 1 // our own copy
+	stale := false
 	for range owners[1:] {
 		if got >= need {
 			break
 		}
-		if <-acks {
+		switch kept := <-acks; {
+		case kept == v:
 			got++
+		case kept.Newer(v):
+			// Our clock is behind, most likely because we restarted and lost
+			// it. Catch up so a retry gets a version that wins.
+			s.clock.Observe(kept.Lamport)
+			stale = true
 		}
 	}
-	if got < need {
-		// The write still sits on the nodes that got it.
+	switch {
+	case got >= need:
+		return protocol.Response{Version: v}
+	case stale:
+		return protocol.Response{Err: "replicas hold a newer version, retry the write"}
+	default:
+		// The write still sits on the nodes that got it. A later read may
+		// return it and spread it with read repair.
 		return protocol.Response{Err: "write quorum not reached"}
 	}
-	return protocol.Response{Version: v}
 }
