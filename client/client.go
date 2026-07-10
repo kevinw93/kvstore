@@ -1,10 +1,11 @@
 // Package client talks to the cluster. It finds a key's owners on the same
 // ring the servers use, sends writes to the primary, and reads from all
-// owners.
+// owners so it can pick the newest value and repair stale copies.
 package client
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"kvstore/protocol"
@@ -15,6 +16,7 @@ type Client struct {
 	ring     *ring.Ring
 	replicas int
 	timeout  time.Duration
+	repairs  sync.WaitGroup
 }
 
 func New(nodes []string, replicas, vnodes int, timeout time.Duration) *Client {
@@ -28,6 +30,7 @@ func (c *Client) Put(key, value string) error {
 }
 
 type reply struct {
+	addr string
 	resp protocol.Response
 	err  error
 }
@@ -41,7 +44,7 @@ func (c *Client) Get(key string) (value string, found bool, err error) {
 	for _, addr := range owners {
 		go func(addr string) {
 			resp, err := protocol.Call(addr, protocol.Request{Op: protocol.OpGet, Key: key}, c.timeout)
-			replies <- reply{resp, err}
+			replies <- reply{addr, resp, err}
 		}(addr)
 	}
 
@@ -61,5 +64,29 @@ func (c *Client) Get(key string) (value string, found bool, err error) {
 			latest = r.resp
 		}
 	}
-	return latest.Value, latest.Found, nil
+	if !latest.Found {
+		return "", false, nil
+	}
+	for _, r := range answered {
+		if !r.resp.Found || latest.Version.Newer(r.resp.Version) {
+			c.repairs.Add(1)
+			go c.repair(r.addr, key, latest)
+		}
+	}
+	return latest.Value, true, nil
+}
+
+// repair pushes the newest version to a stale owner. It runs in the
+// background, so the read isn't slowed down, and failures are ignored
+// because the next read will try again.
+func (c *Client) repair(addr, key string, latest protocol.Response) {
+	defer c.repairs.Done()
+	req := protocol.Request{Op: protocol.OpReplicate, Key: key, Value: latest.Value, Version: latest.Version}
+	protocol.Call(addr, req, c.timeout)
+}
+
+// Close waits for background repairs, so a short-lived process doesn't
+// exit before they land.
+func (c *Client) Close() {
+	c.repairs.Wait()
 }

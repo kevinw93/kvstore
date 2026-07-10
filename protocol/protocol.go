@@ -22,7 +22,7 @@ type Op string
 const (
 	OpGet       Op = "GET"
 	OpPut       Op = "PUT"       // client to primary
-	OpReplicate Op = "REPLICATE" // primary to replica
+	OpReplicate Op = "REPLICATE" // primary to replica, and read repair
 )
 
 // Version orders writes for last-writer-wins. Lamport timestamps can tie

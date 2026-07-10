@@ -21,6 +21,7 @@ func main() {
 	flag.Parse()
 
 	c := client.New(strings.Split(*nodes, ","), *replicas, *vnodes, time.Second)
+	defer c.Close()
 	args := flag.Args()
 	switch {
 	case len(args) == 3 && args[0] == "put":
