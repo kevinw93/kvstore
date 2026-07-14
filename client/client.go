@@ -15,17 +15,17 @@ import (
 type Client struct {
 	ring     *ring.Ring
 	replicas int
-	timeout  time.Duration
+	conns    *protocol.Pool
 	repairs  sync.WaitGroup
 }
 
 func New(nodes []string, replicas, vnodes int, timeout time.Duration) *Client {
-	return &Client{ring: ring.New(vnodes, nodes...), replicas: replicas, timeout: timeout}
+	return &Client{ring: ring.New(vnodes, nodes...), replicas: replicas, conns: protocol.NewPool(timeout)}
 }
 
 func (c *Client) Put(key, value string) error {
 	primary := c.ring.Owners(key, c.replicas)[0]
-	_, err := protocol.Call(primary, protocol.Request{Op: protocol.OpPut, Key: key, Value: value}, c.timeout)
+	_, err := c.conns.Call(primary, protocol.Request{Op: protocol.OpPut, Key: key, Value: value})
 	return err
 }
 
@@ -43,7 +43,7 @@ func (c *Client) Get(key string) (value string, found bool, err error) {
 	replies := make(chan reply, len(owners))
 	for _, addr := range owners {
 		go func(addr string) {
-			resp, err := protocol.Call(addr, protocol.Request{Op: protocol.OpGet, Key: key}, c.timeout)
+			resp, err := c.conns.Call(addr, protocol.Request{Op: protocol.OpGet, Key: key})
 			replies <- reply{addr, resp, err}
 		}(addr)
 	}
@@ -82,11 +82,12 @@ func (c *Client) Get(key string) (value string, found bool, err error) {
 func (c *Client) repair(addr, key string, latest protocol.Response) {
 	defer c.repairs.Done()
 	req := protocol.Request{Op: protocol.OpReplicate, Key: key, Value: latest.Value, Version: latest.Version}
-	protocol.Call(addr, req, c.timeout)
+	c.conns.Call(addr, req)
 }
 
 // Close waits for background repairs, so a short-lived process doesn't
 // exit before they land.
 func (c *Client) Close() {
 	c.repairs.Wait()
+	c.conns.Close()
 }

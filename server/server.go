@@ -34,6 +34,7 @@ type Server struct {
 	cfg   Config
 	ring  *ring.Ring
 	clock clock.Lamport
+	peers *protocol.Pool
 	ln    net.Listener
 
 	mu    sync.Mutex
@@ -47,6 +48,7 @@ func Start(ln net.Listener, cfg Config) *Server {
 	s := &Server{
 		cfg:   cfg,
 		ring:  ring.New(cfg.VNodes, cfg.Nodes...),
+		peers: protocol.NewPool(cfg.Timeout),
 		ln:    ln,
 		store: map[string]entry{},
 		conns: map[net.Conn]bool{},
@@ -65,6 +67,7 @@ func (s *Server) Close() {
 	}
 	s.mu.Unlock()
 	s.wg.Wait()
+	s.peers.Close()
 }
 
 func (s *Server) acceptLoop() {
@@ -146,7 +149,7 @@ func (s *Server) put(key, value string) protocol.Response {
 	for _, addr := range owners[1:] {
 		go func(addr string) {
 			req := protocol.Request{Op: protocol.OpReplicate, Key: key, Value: value, Version: v}
-			resp, _ := protocol.Call(addr, req, s.cfg.Timeout)
+			resp, _ := s.peers.Call(addr, req)
 			acks <- resp.Version // zero, so no ack, if the call failed
 		}(addr)
 	}

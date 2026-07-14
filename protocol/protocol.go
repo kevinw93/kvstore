@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -84,24 +85,93 @@ func Read(r io.Reader, msg any) error {
 	return json.Unmarshal(body, msg)
 }
 
-// Call sends one request on a new connection. A server-side failure comes
-// back as an error too.
-func Call(addr string, req Request, timeout time.Duration) (Response, error) {
-	conn, err := net.DialTimeout("tcp", addr, timeout)
+// Pool reuses connections, since a new one per request quickly exhausts
+// the machine's ephemeral ports under load.
+type Pool struct {
+	timeout time.Duration
+	mu      sync.Mutex
+	idle    map[string][]net.Conn
+}
+
+const maxIdle = 16 // per address
+
+func NewPool(timeout time.Duration) *Pool {
+	return &Pool{timeout: timeout, idle: map[string][]net.Conn{}}
+}
+
+// Call turns a server-side failure into an error too.
+//
+// If a reused connection fails, Call retries once on a fresh one, because
+// the peer may have restarted since the connection was opened. Every
+// request is safe to repeat: GET and REPLICATE are idempotent, and a
+// repeated PUT just writes the same value again under a newer version.
+func (p *Pool) Call(addr string, req Request) (Response, error) {
+	conn, reused, err := p.get(addr)
 	if err != nil {
 		return Response{}, err
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(timeout))
-	if err := Write(conn, req); err != nil {
+	resp, err := p.roundTrip(conn, req)
+	if err != nil && reused {
+		conn.Close()
+		if conn, err = p.dial(addr); err != nil {
+			return Response{}, err
+		}
+		resp, err = p.roundTrip(conn, req)
+	}
+	if err != nil {
+		conn.Close()
 		return Response{}, err
 	}
-	var resp Response
-	if err := Read(conn, &resp); err != nil {
-		return Response{}, err
-	}
+	p.put(addr, conn)
 	if resp.Err != "" {
 		return resp, errors.New(resp.Err)
 	}
 	return resp, nil
+}
+
+func (p *Pool) roundTrip(conn net.Conn, req Request) (Response, error) {
+	conn.SetDeadline(time.Now().Add(p.timeout))
+	if err := Write(conn, req); err != nil {
+		return Response{}, err
+	}
+	var resp Response
+	err := Read(conn, &resp)
+	return resp, err
+}
+
+func (p *Pool) dial(addr string) (net.Conn, error) {
+	return net.DialTimeout("tcp", addr, p.timeout)
+}
+
+func (p *Pool) get(addr string) (conn net.Conn, reused bool, err error) {
+	p.mu.Lock()
+	if conns := p.idle[addr]; len(conns) > 0 {
+		conn = conns[len(conns)-1]
+		p.idle[addr] = conns[:len(conns)-1]
+		p.mu.Unlock()
+		return conn, true, nil
+	}
+	p.mu.Unlock()
+	conn, err = p.dial(addr)
+	return conn, false, err
+}
+
+func (p *Pool) put(addr string, conn net.Conn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.idle[addr]) >= maxIdle {
+		conn.Close()
+		return
+	}
+	p.idle[addr] = append(p.idle[addr], conn)
+}
+
+func (p *Pool) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, conns := range p.idle {
+		for _, c := range conns {
+			c.Close()
+		}
+	}
 }
