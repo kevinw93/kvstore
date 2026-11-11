@@ -132,20 +132,3 @@ Prints the newest value a majority of owners returned, or `(not found)` with exi
 6. Read the key again. The client notices the restarted node has nothing and repairs it in the background. A following read finds the value on all three owners.
 
 A PUT goes only to the key's primary, so if the primary is down, writes to that key fail until it comes back. Reads keep working.
-
-## Things Worth Noticing
-
-- **A restarted node loses its clock.** Data and the Lamport clock both live in memory, so a restarted primary would stamp new writes with versions older than the ones its replicas already hold. The replicas would keep the old value while the client was told OK. To prevent that, replicas reply with the version they kept. If it's newer than the write, the primary catches its clock up and reports the write as failed, and the retry wins.
-- **This is not linearizable.** Last-writer-wins silently drops one of two concurrent writes, and a PUT that failed its quorum can still surface later through read repair, because the nodes that got it keep it. Stronger guarantees need consensus, for example Raft.
-- **Membership is static.** The ring handles a new server with little remapping, but nothing moves existing data to it. Adding or removing a node means restarting the cluster with a new `-nodes` list and losing whatever moved.
-
-## Future Work
-
-- **Tests.** Every step was checked by hand with throwaway programs. Turning those into `go test` suites is the first thing to do.
-- **Persistence.** Write each node's data and clock to disk so a restart doesn't lose them.
-- **Primary failover.** Let another owner accept a write when the primary is down, with hinted handoff to bring the primary up to date later.
-- **Membership changes and data movement.** Gossip-based failure detection, and streaming keys to their new owners when the ring changes.
-- **Anti-entropy.** A background job that compares replicas, for example with Merkle trees, so data that's rarely read still converges.
-- **Tunable consistency.** Let each request choose its read and write quorum sizes.
-- **Security.** TLS and authentication between clients and servers.
-- **Metrics.** Request latency, quorum failures and repair counts.
