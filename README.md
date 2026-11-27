@@ -4,7 +4,7 @@
 
 kvstore is a small Dynamo-style key/value store written in Go. It runs as a cluster of independent server processes that split the key space between them, keep several copies of every key, and keep answering while some nodes are down.
 
-I built it to learn the pieces a distributed store is made of: a wire protocol over raw TCP, concurrent request handling, consistent hashing, quorum replication, logical clocks and read repair. It uses only the Go standard library.
+I built it to learn the pieces a distributed store is made of, which include a wire protocol over raw TCP, concurrent request handling, consistent hashing, quorum replication, logical clocks and read repair. It uses only the Go standard library.
 
 A single machine holding all the data is simple, but it limits how much you can store and fails all at once. kvstore spreads keys over many nodes and replicates each one, so losing a node costs neither data nor availability as long as a majority of each key's owners are still up.
 
@@ -18,11 +18,13 @@ A single machine holding all the data is simple, but it limits how much you can 
 - **Quorum reads.** The client asks every owner and needs a majority to answer. Because writes also need a majority, any read majority overlaps the last successful write.
 - **Last-writer-wins with Lamport timestamps.** The primary stamps every write with its Lamport time plus its own address as a tiebreak, so all replicas agree on the winner. Replicas keep the newest version they've seen, so late retries and repairs can't roll a value back.
 - **Read repair.** After a GET, the client pushes the newest version in the background to any owner that answered with an older one or nothing. `Close` waits for those pushes, so a short-lived CLI process doesn't exit first.
+- **Joining and leaving at runtime.** `kvcli join` and `kvcli leave` change the membership in two phases and move only the keys whose owners changed. Adding a sixth node to five sent 17.7% of all copies, close to the ideal 1/6.
+- **Benchmark tool.** `kvbench` runs concurrent clients against a live cluster and reports throughput and latency percentiles.
 - **Connection pooling.** Opening a fresh connection per request eventually exhausts the machine's ephemeral ports, because closed connections sit in TIME_WAIT. The pool reuses connections and retries once on a fresh one if a reused connection turns out to be dead, for example because the peer restarted.
 
 ## Architecture Overview
 
-The cluster is a fixed list of server addresses that every server and client is started with. Each process builds the same ring from that list, so they all agree on who owns what without talking to each other.
+Every server starts with a list of node addresses and builds a ring from it. Each process builds the same ring from the same list, so they all agree on who owns what without coordinating. The list can change at runtime (see Changing membership). Clients fetch the list from any node and re-fetch it when a node tells them their view is stale.
 
 ### Client (`client`, `cmd/kvcli`)
 
@@ -35,14 +37,15 @@ The cluster is a fixed list of server addresses that every server and client is 
 
 - Accepts connections and serves each in its own goroutine.
 - Keeps an in-memory map from key to value and version.
-- For a PUT it is the primary for, it stamps a version, stores it, forwards it to the other owners, and waits for a write quorum. It rejects PUTs for keys it isn't the primary for and names the node that is.
+- For a PUT it is the primary for, it stamps a version, stores it, forwards it to the other owners, and waits for a write quorum.
 - For a REPLICATE from a primary or from read repair, it keeps the newer of the stored and incoming versions and reports which one it kept.
 - For a GET, it returns its local value and version.
+- It answers `ErrWrongNode` to any GET, PUT or REPLICATE for a key it doesn't own (for a PUT, a key it isn't the primary for). The client then refreshes its membership and retries.
 
 ### Ring (`ring`)
 
 - Maps each key to the first virtual node clockwise from its hash, then walks on to collect distinct physical nodes for the replicas.
-- Is read-only after it's built, so the server shares one ring across all its goroutines.
+- Is read-only after it's built, so the server shares one ring across all its goroutines. A membership change builds a new ring and swaps it in.
 
 ### Protocol (`protocol`) and clock (`clock`)
 
@@ -63,7 +66,7 @@ cd kvstore
 go build -o bin/ ./cmd/...
 ```
 
-This produces `bin/kvserver` and `bin/kvcli`.
+This produces `bin/kvserver`, `bin/kvcli` and `bin/kvbench`.
 
 ### Running a cluster
 
@@ -85,7 +88,7 @@ Servers bind to localhost unless you pass a different `-addr`. There is no authe
 
 ## Usage
 
-Every `kvcli` call takes the same `-nodes` list as the servers. These examples use a shell variable for it.
+`kvcli` only needs one live node in `-nodes`. It fetches the rest of the membership from the first one. These examples pass the full list in a shell variable anyway.
 
 ```sh
 NODES=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003,127.0.0.1:7004,127.0.0.1:7005
@@ -132,3 +135,45 @@ Prints the newest value a majority of owners returned, or `(not found)` with exi
 6. Read the key again. The client notices the restarted node has nothing and repairs it in the background. A following read finds the value on all three owners.
 
 A PUT goes only to the key's primary, so if the primary is down, writes to that key fail until it comes back. Reads keep working.
+
+## Changing membership
+
+To add a node, start it with the new full list, then join it:
+
+```sh
+./bin/kvserver -addr 127.0.0.1:7006 -nodes $NODES,127.0.0.1:7006 &
+./bin/kvcli -nodes $NODES join 127.0.0.1:7006
+```
+
+To remove it, leave first, then stop the process:
+
+```sh
+./bin/kvcli -nodes $NODES leave 127.0.0.1:7006
+```
+
+A change runs in two phases. First every node, old and new, swaps in the new ring. Then every node sends each key it holds to any owner the key gained, and deletes keys it no longer owns once those sends succeed. The transfers wait until every node has the new ring, because a node refuses keys it doesn't think it owns.
+
+`join` and `leave` print how much moved. Each key is counted once, by its old primary. Every old holder sends its own copy, so the network carries up to `-replicas` times the reported copies. Keys still in transit can briefly read as missing.
+
+There's no failure detection. A crashed node stays in the membership until someone runs `leave` for it, and its keys aren't handed off.
+
+## Benchmarking
+
+With the cluster running:
+
+```sh
+./bin/kvbench -nodes 127.0.0.1:7001 -clients 32 -keys 10000 -duration 10s -reads 0.5
+```
+
+It writes every key once, then runs a random mix of reads and writes for the duration, and prints ops/sec and p50/p95/p99/max latency for each phase.
+
+Results from one laptop, with all five servers and the benchmark on the same machine, 3 replicas, 32 clients, 10,000 keys and 100-byte values:
+
+| Phase | Throughput | p50 | p99 |
+|---|---|---|---|
+| Preload (all writes) | 11,400 ops/s | 2.5 ms | 6.9 ms |
+| Mixed, 50% reads | 12,900 ops/s | reads 1.7 ms, writes 3.2 ms | reads 2.3 ms, writes 4.1 ms |
+
+Adding a sixth node right after gave 53% of keys a new owner (the expected R/(N+1) is 50%) and sent 17.7% of all copies (expected 1/(N+1) is 16.7%), in 0.4 s. A sample of 200 keys read back with none missing after the join and again after the leave.
+
+Real networks add latency, so treat these numbers as an upper bound.

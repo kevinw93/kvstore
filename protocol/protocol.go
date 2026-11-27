@@ -24,7 +24,17 @@ const (
 	OpGet       Op = "GET"
 	OpPut       Op = "PUT"       // client to primary
 	OpReplicate Op = "REPLICATE" // primary to replica, and read repair
+
+	// Membership changes run in two phases so no node pushes a key to a
+	// peer that doesn't yet know it owns it.
+	OpMembers    Op = "MEMBERS"     // read the current node list
+	OpSetMembers Op = "SET_MEMBERS" // phase 1: switch to a new node list
+	OpTransfer   Op = "TRANSFER"    // phase 2: push keys to their new owners
 )
+
+// ErrWrongNode means the node doesn't own the key under its current
+// membership. The client's view is stale and should be refreshed.
+var ErrWrongNode = errors.New("this node doesn't own the key")
 
 // Version orders writes for last-writer-wins. Lamport timestamps can tie
 // across nodes, so the writing node's address breaks ties. That makes the
@@ -45,14 +55,26 @@ type Request struct {
 	Op      Op
 	Key     string
 	Value   string
-	Version Version // REPLICATE only
+	Version Version  // REPLICATE only
+	Nodes   []string // SET_MEMBERS only
 }
 
 type Response struct {
-	Found   bool
-	Value   string
-	Version Version
-	Err     string
+	Found    bool
+	Value    string
+	Version  Version
+	Nodes    []string // MEMBERS
+	Transfer TransferStats
+	Err      string
+}
+
+// TransferStats counts each key once, at the node that was its primary
+// before the change.
+type TransferStats struct {
+	Keys      int // keys this node was primary for
+	Reowned   int // of those, keys that gained at least one new owner
+	NewCopies int // copies sent to new owners
+	Dropped   int // keys this node no longer owns and deleted
 }
 
 func Write(w io.Writer, msg any) error {
@@ -123,10 +145,13 @@ func (p *Pool) Call(addr string, req Request) (Response, error) {
 		return Response{}, err
 	}
 	p.put(addr, conn)
-	if resp.Err != "" {
-		return resp, errors.New(resp.Err)
+	switch resp.Err {
+	case "":
+		return resp, nil
+	case ErrWrongNode.Error():
+		return resp, ErrWrongNode
 	}
-	return resp, nil
+	return resp, errors.New(resp.Err)
 }
 
 func (p *Pool) roundTrip(conn net.Conn, req Request) (Response, error) {

@@ -5,10 +5,15 @@
 // replies once a majority of owners, itself included, have the write.
 // Replicas keep whichever version is newest, so retries and repairs arriving
 // late or out of order can't roll a value back.
+//
+// Membership can change at runtime in two phases. SET_MEMBERS swaps in a new
+// ring on every node. TRANSFER then sends each key to any owner it gained and
+// deletes keys the node no longer owns.
 package server
 
 import (
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -19,7 +24,7 @@ import (
 
 type Config struct {
 	Self     string   // this node's address, as it appears in Nodes
-	Nodes    []string // every node in the cluster
+	Nodes    []string // every node in the cluster at startup
 	Replicas int      // copies of each key, the primary included
 	VNodes   int      // virtual nodes per physical node
 	Timeout  time.Duration
@@ -32,12 +37,14 @@ type entry struct {
 
 type Server struct {
 	cfg   Config
-	ring  *ring.Ring
 	clock clock.Lamport
 	peers *protocol.Pool
 	ln    net.Listener
 
 	mu    sync.Mutex
+	nodes []string
+	ring  *ring.Ring
+	prev  *ring.Ring // ring before the last SET_MEMBERS, used by TRANSFER
 	store map[string]entry
 	conns map[net.Conn]bool
 
@@ -47,6 +54,7 @@ type Server struct {
 func Start(ln net.Listener, cfg Config) *Server {
 	s := &Server{
 		cfg:   cfg,
+		nodes: cfg.Nodes,
 		ring:  ring.New(cfg.VNodes, cfg.Nodes...),
 		peers: protocol.NewPool(cfg.Timeout),
 		ln:    ln,
@@ -107,9 +115,21 @@ func (s *Server) serveConn(conn net.Conn) {
 	}
 }
 
+var wrongNode = protocol.Response{Err: protocol.ErrWrongNode.Error()}
+
+func (s *Server) owners(key string) []string {
+	s.mu.Lock()
+	r := s.ring
+	s.mu.Unlock()
+	return r.Owners(key, s.cfg.Replicas)
+}
+
 func (s *Server) handle(req protocol.Request) protocol.Response {
 	switch req.Op {
 	case protocol.OpGet:
+		if !slices.Contains(s.owners(req.Key), s.cfg.Self) {
+			return wrongNode
+		}
 		s.mu.Lock()
 		e, ok := s.store[req.Key]
 		s.mu.Unlock()
@@ -117,10 +137,76 @@ func (s *Server) handle(req protocol.Request) protocol.Response {
 	case protocol.OpPut:
 		return s.put(req.Key, req.Value)
 	case protocol.OpReplicate:
+		// Refusing keys we don't own keeps a stale client's read repair from
+		// planting copies nobody will ever read or clean up.
+		if !slices.Contains(s.owners(req.Key), s.cfg.Self) {
+			return wrongNode
+		}
 		s.clock.Observe(req.Version.Lamport)
 		return protocol.Response{Version: s.apply(req.Key, req.Value, req.Version)}
+	case protocol.OpMembers:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return protocol.Response{Nodes: s.nodes}
+	case protocol.OpSetMembers:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.prev, s.ring, s.nodes = s.ring, ring.New(s.cfg.VNodes, req.Nodes...), req.Nodes
+		return protocol.Response{}
+	case protocol.OpTransfer:
+		return protocol.Response{Transfer: s.transfer()}
 	}
 	return protocol.Response{Err: "unknown op " + string(req.Op)}
+}
+
+// transfer sends each key to the owners it gained in the last membership
+// change, then deletes keys this node no longer owns. Every old holder sends
+// its copy, so one slow or failed send doesn't strand a key, and last-writer-
+// wins makes the duplicates harmless. A key is only deleted once all of this
+// node's sends for it succeeded.
+func (s *Server) transfer() protocol.TransferStats {
+	s.mu.Lock()
+	prev, cur := s.prev, s.ring
+	held := make(map[string]entry, len(s.store))
+	for k, e := range s.store {
+		held[k] = e
+	}
+	s.mu.Unlock()
+
+	var st protocol.TransferStats
+	if prev == nil {
+		return st
+	}
+	for key, e := range held {
+		before := prev.Owners(key, s.cfg.Replicas)
+		after := cur.Owners(key, s.cfg.Replicas)
+		sent := true
+		gained := 0
+		for _, addr := range after {
+			if slices.Contains(before, addr) {
+				continue
+			}
+			gained++
+			req := protocol.Request{Op: protocol.OpReplicate, Key: key, Value: e.value, Version: e.version}
+			if _, err := s.peers.Call(addr, req); err != nil {
+				sent = false
+			}
+		}
+		if before[0] == s.cfg.Self {
+			st.Keys++
+			if gained > 0 {
+				st.Reowned++
+				st.NewCopies += gained
+			}
+		}
+		if sent && !slices.Contains(after, s.cfg.Self) {
+			s.mu.Lock()
+			delete(s.store, key)
+			s.mu.Unlock()
+			st.Dropped++
+		}
+	}
+	return st
 }
 
 // apply keeps the newer of the stored and incoming versions and returns
@@ -136,9 +222,9 @@ func (s *Server) apply(key, value string, v protocol.Version) protocol.Version {
 }
 
 func (s *Server) put(key, value string) protocol.Response {
-	owners := s.ring.Owners(key, s.cfg.Replicas)
+	owners := s.owners(key)
 	if owners[0] != s.cfg.Self {
-		return protocol.Response{Err: "not the primary for this key, send to " + owners[0]}
+		return wrongNode
 	}
 
 	v := protocol.Version{Lamport: s.clock.Tick(), Node: s.cfg.Self}
